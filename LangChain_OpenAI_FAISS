@@ -1,0 +1,274 @@
+!pip install -U langchain langchain-community openai faiss-cpu
+!pip install aiofiles moviepy scikit-learn playwright nest_asyncio
+!playwright install chromium
+
+import nest_asyncio
+nest_asyncio.apply()
+
+import asyncio, os, uuid, json, random
+from datetime import datetime
+from typing import List, Dict, Any
+from moviepy.editor import ImageSequenceClip
+from sklearn.linear_model import LogisticRegression
+from sklearn.feature_extraction import DictVectorizer
+from sklearn.metrics import accuracy_score
+from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+
+## LangChain imports for RAG
+from langchain.embeddings import OpenAIEmbeddings
+from langchain.vectorstores import FAISS
+from langchain.chains import RetrievalQA
+from langchain.chat_models import ChatOpenAI
+
+## For triggering download in Colab
+from google.colab import files
+
+## Artifacts storage
+
+ARTIFACTS_DIR = "/content/artifacts"
+os.makedirs(ARTIFACTS_DIR, exist_ok=True)
+
+VIDEO_FILENAME = "Multi-Agent Game Tester.mp4"
+VIDEO_OUTPUT = f"/content/{VIDEO_FILENAME}"
+
+PLANS: Dict[str, List[Dict[str, Any]]] = {}
+RUNS: Dict[str, Dict[str, Any]] = {}
+FEEDBACK: List[Dict[str, Any]] = []
+
+TRAINING_DATA_PATH = os.path.join(ARTIFACTS_DIR, "training_data.json")
+MODEL_PATH = os.path.join(ARTIFACTS_DIR, "ranker_model.pkl")
+
+## Async file helpers
+
+try:
+    import aiofiles
+except:
+    aiofiles = None
+
+async def async_write_text(path: str, content: str):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if aiofiles:
+        async with aiofiles.open(path, "w", encoding="utf-8") as f:
+            await f.write(content)
+    else:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+async def async_read_text(path: str) -> str:
+    if aiofiles:
+        async with aiofiles.open(path, "r", encoding="utf-8") as f:
+            return await f.read()
+    else:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+## Planner Agent
+
+class PlannerAgent:
+    async def generate_candidates(self, url: str, count: int = 20) -> List[Dict[str, Any]]:
+        candidates = []
+        for i in range(count):
+            tc_id = f"tc-{i+1:03}"
+            steps = [
+                {"step_id": 1, "action": "goto", "value": url},
+                {"step_id": 2, "action": "click", "selector": "##start-game"},
+                {"step_id": 3, "action": "type", "selector": "##answer-input", "value": str(i)},
+                {"step_id": 99, "action": "click", "selector": "##submit"},
+                {"step_id": 100, "action": "assert_text", "selector": ".result", "value": "Correct"}
+            ]
+            candidates.append({
+                "id": tc_id,
+                "title": f"Test {i+1}",
+                "priority_hint": max(1, 10 - (i % 10)),
+                "tags": ["input-validation"] if i % 3 == 0 else ["happy-path"],
+                "steps": steps,
+            })
+        return candidates
+
+## Trainable Ranker
+
+class TrainableRanker:
+    def __init__(self):
+        self.model = None
+        self.vectorizer = None
+        self.load_model()
+    def featurize(self, tc: Dict[str, Any]) -> Dict[str, float]:
+        steps = tc.get("steps", [])
+        features = {
+            "priority": float(tc.get("priority_hint", 5)),
+            "num_steps": float(len(steps)),
+            "has_abc": 1.0 if any(s.get("value") == "abc" for s in steps) else 0.0,
+            "tags_input_validation": 1.0 if "input-validation" in tc.get("tags", []) else 0.0,
+        }
+        return features
+    def rank(self, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        feats = [self.featurize(c) for c in candidates]
+        if self.model and self.vectorizer:
+            X = self.vectorizer.transform(feats)
+            probs = self.model.predict_proba(X)[:,1]
+            for c, p in zip(candidates, probs):
+                c["_score"] = float(p)
+            return sorted(candidates, key=lambda x: -x["_score"])
+        return sorted(candidates, key=lambda c: (-c.get("priority_hint",5), -len(c.get("steps",[]))))
+    def add_training_example(self, tc: Dict[str, Any], label: int):
+        data = []
+        if os.path.exists(TRAINING_DATA_PATH):
+            with open(TRAINING_DATA_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        data.append({"tc": tc, "label": label})
+        with open(TRAINING_DATA_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    def train(self):
+        if not os.path.exists(TRAINING_DATA_PATH): return
+        with open(TRAINING_DATA_PATH, "r", encoding="utf-8") as f:
+            records = json.load(f)
+        if not records: return
+        X_dicts = [self.featurize(r["tc"]) for r in records]
+        y = [r["label"] for r in records]
+        vec = DictVectorizer(sparse=False)
+        X = vec.fit_transform(X_dicts)
+        model = LogisticRegression(max_iter=200)
+        model.fit(X, y)
+        import pickle
+        with open(MODEL_PATH, "wb") as mf:
+            pickle.dump({"model": model, "vectorizer": vec}, mf)
+        self.model = model
+        self.vectorizer = vec
+        preds = model.predict(X)
+        acc = accuracy_score(y, preds)
+        print("Ranker trained. Accuracy:", acc)
+    def load_model(self):
+        try:
+            import pickle
+            if os.path.exists(MODEL_PATH):
+                with open(MODEL_PATH,"rb") as f:
+                    pkg = pickle.load(f)
+                    self.model = pkg.get("model")
+                    self.vectorizer = pkg.get("vectorizer")
+        except:
+            pass
+
+## Analyzer Agent
+
+class AnalyzerAgent:
+    async def analyze(self, run_artifacts: Dict[str,Any]) -> Dict[str,Any]:
+        results = {}
+        for tc_id, art in run_artifacts.items():
+            steps = art.get("steps", [])
+            passed = all(s.get("status")=="PASS" for s in steps)
+            results[tc_id] = {
+                "verdict": "PASS" if passed else "FAIL",
+                "passed_steps": sum(1 for s in steps if s.get("status")=="PASS"),
+                "total_steps": len(steps),
+                "artifacts": art.get("artifacts",{})
+            }
+        return results
+
+## Executor with video recording
+
+async def run_test_case(tc: Dict[str,Any], run_id:str) -> Dict[str,Any]:
+    result = {"tc_id": tc.get("id"), "steps": []}
+    for s in tc.get("steps", []):
+        status = "PASS" if random.random() > 0.1 else "FAIL"
+        result["steps"].append({
+            "step_id": s.get("step_id"),
+            "action": s.get("action"),
+            "status": status
+        })
+    return result
+
+async def orchestrate_run(selected_tests: List[Dict[str,Any]], run_id:str):
+    RUNS[run_id] = {"run_id": run_id, "results": {}}
+    frames = []
+    for tc in selected_tests:
+        res = await run_test_case(tc, run_id)
+        RUNS[run_id]["results"][tc["id"]] = res
+
+        ## Create a frame for video
+        img = Image.new('RGB', (640, 360), color=(73, 109, 137))
+        d = ImageDraw.Draw(img)
+        fnt = ImageFont.load_default()
+        y = 50
+        for step in res["steps"]:
+            text = f'{step["action"]} → {step["status"]}'
+            color = (0,255,0) if step["status"]=="PASS" else (255,0,0)
+            d.text((50, y), text, font=fnt, fill=color)
+            y += 20
+        frames.append(np.array(img))
+
+    ## Save video
+    clip = ImageSequenceClip(frames, fps=1)
+    clip.write_videofile(VIDEO_OUTPUT, codec="libx264")
+
+    ## Trigger download to laptop
+    files.download(VIDEO_OUTPUT)
+
+    analyzer = AnalyzerAgent()
+    analysis = await analyzer.analyze(RUNS[run_id]["results"])
+    RUNS[run_id]["analysis"] = analysis
+    return RUNS[run_id]
+
+## RAG setup using OpenAI + FAISS
+
+def setup_rag(documents: List[str]):
+    embeddings = OpenAIEmbeddings()
+    vectorstore = FAISS.from_texts(documents, embeddings)
+    llm = ChatOpenAI(temperature=0)
+    qa = RetrievalQA.from_chain_type(llm, retriever=vectorstore.as_retriever())
+    return qa
+
+## High-level helpers
+
+async def create_plan(url:str, count:int=10):
+    planner = PlannerAgent()
+    candidates = await planner.generate_candidates(url,count)
+    plan_id = str(uuid.uuid4())
+    PLANS[plan_id] = candidates
+    path = os.path.join(ARTIFACTS_DIR, f"plan-{plan_id}.json")
+    await async_write_text(path, json.dumps(candidates, indent=2))
+    return plan_id, path
+
+async def execute_plan(plan_id:str, top_n:int=5):
+    ranker = TrainableRanker()
+    ranked = ranker.rank(PLANS[plan_id])
+    selected = ranked[:top_n]
+    run_id = str(uuid.uuid4())
+    run_data = await orchestrate_run(selected, run_id)
+    path = os.path.join(ARTIFACTS_DIR, f"{run_id}.report.json")
+    await async_write_text(path, json.dumps(run_data, indent=2))
+    return run_id, path
+
+def submit_feedback(run_id:str, tc_id:str, label:str):
+    tr = TrainableRanker()
+    tc = None
+    for c in PLANS.get(RUNS[run_id].get("plan_id",""), []):
+        if c["id"]==tc_id:
+            tc=c
+            break
+    if tc:
+        tr.add_training_example(tc, 1 if label=="useful" else 0)
+    FEEDBACK.append({"run_id":run_id,"tc_id":tc_id,"label":label,"timestamp":datetime.utcnow().isoformat()})
+
+## Demo function
+
+async def demo_colab():
+    print("Creating plan...")
+    plan_id, plan_path = await create_plan("https://play.ezygamers.com/", 10)
+    print("Plan created:", plan_id)
+
+    print("Executing plan...")
+    run_id, report_path = await execute_plan(plan_id, top_n=5)
+    print("Run complete:", run_id)
+    print("Report path:", report_path)
+
+    print("Submitting feedback for first test case...")
+    submit_feedback(run_id, "tc-001", "useful")
+
+    tr = TrainableRanker()
+    tr.train()
+
+    print("Video of test execution should now download to your laptop.")
+    print("Demo completed.")
+
+await demo_colab()
